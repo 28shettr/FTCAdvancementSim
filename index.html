@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>FTC Advancement (Prototype)</title>
+    <title>FTC Advancement</title>
 
     <script src="https://cdn.tailwindcss.com"></script>
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -202,16 +202,14 @@
         let teamFields = [];
         try {
           teamFields = await getTypeFields("Team");
-        } catch (err) {
-          warnings.push("Could not introspect Team type; award history disabled.");
+        } catch {
+          // optional soft warning (you can delete this line too if you want total silence)
+          // warnings.push("Could not load award history for this run.");
           return { awardRows, warnings };
         }
 
         const awardField = teamFields.find((f) => /award/i.test(f.name));
-        if (!awardField) {
-          warnings.push("No awards field found on Team; award history disabled.");
-          return { awardRows, warnings };
-        }
+        if (!awardField) return { awardRows, warnings };
 
         const awardFieldName = awardField.name;
         const awardTypeName = unwrapNamed(awardField.type);
@@ -248,10 +246,7 @@
         let selection = "";
         if (awardTypeName) selection = await buildSelection(awardTypeName, 2);
 
-        if (!selection) {
-          warnings.push(`Found Team.${awardFieldName} but couldn't build a readable selection; award history disabled.`);
-          return { awardRows, warnings };
-        }
+        if (!selection) return { awardRows, warnings };
 
         const blocks = teamNumbers
           .map(
@@ -269,9 +264,7 @@
         let data;
         try {
           data = await gql(q, {});
-        } catch (err) {
-          warnings.push(`Tried Team.${awardFieldName} but query failed; award history disabled.`);
-          warnings.push(String(err.message || err));
+        } catch {
           return { awardRows, warnings };
         }
 
@@ -322,7 +315,7 @@
           }
         }
 
-        warnings.push(`Award history loaded from Team.${awardFieldName}.`);
+        // ✅ removed: "Award history loaded from Team.awards."
         return { awardRows, warnings };
       }
 
@@ -504,8 +497,6 @@
         // 4) Awards (history boost)
         const awardPtsArr = new Array(N).fill(0);
         const awardsLabel = new Array(N).fill("No major award");
-
-        // also track actual Inspire place per team for this simulation (1/2/3 or null)
         const inspirePlaceArr = new Array(N).fill(null);
 
         if (knobs.useAwards) {
@@ -515,7 +506,7 @@
             return knobs.awardA * t.zStrength + knobs.awardB * t.zHist + historyBoost + randn() * knobs.awardNoise;
           });
 
-          // Inspire 1/2/3 (record label + inspirePlaceArr)
+          // Inspire 1/2/3
           (function pickInspire() {
             const remainingIdx = [...teams.keys()];
             for (let place = 1; place <= 3; place++) {
@@ -585,16 +576,12 @@
         const sumAlliancePts = new Map();
         const sumQualPts = new Map();
 
-        // mode counters for labels in parentheses
         const modeQual = new Map();
         const modeAlliance = new Map();
         const modePlayoff = new Map();
 
-        // Inspire tracking to label Inspire 1/2/3 when it actually happens often
-        const inspireCounts = new Map(); // teamNumber -> [c1,c2,c3]
-        const inspireAny = new Map(); // teamNumber -> count (any inspire)
-
-        // still keep awards mode for non-inspire label fallback
+        const inspireCounts = new Map();
+        const inspireAny = new Map();
         const modeAwardsFallback = new Map();
 
         for (const r of baseRows) {
@@ -612,6 +599,9 @@
 
           inspireCounts.set(r.teamNumber, [0, 0, 0]);
           inspireAny.set(r.teamNumber, 0);
+
+          // ✅ make sure every team has a numeric pAdvance slot even before sim
+          // (we keep it here as default initialization)
         }
 
         for (let it = 0; it < K; it++) {
@@ -630,11 +620,8 @@
             inc(modeQual.get(tn), sim.qualLabel[i]);
             inc(modeAlliance.get(tn), sim.allianceLabel[i]);
             inc(modePlayoff.get(tn), sim.playoffLabel[i]);
-
-            // fallback label mode (Other award / No major award etc.)
             inc(modeAwardsFallback.get(tn), sim.awardsLabel[i]);
 
-            // Inspire 1/2/3 exact place frequency
             const p = sim.inspirePlaceArr[i];
             if (p === 1 || p === 2 || p === 3) {
               inspireAny.set(tn, inspireAny.get(tn) + 1);
@@ -649,22 +636,16 @@
           }
         }
 
-        // ---- GLOBAL INSPIRE TAGS (exactly one of each) ----
-        const inspireScore = []; // [{ tn, score }]
-
+        // global Inspire tags (best 1/2/3)
+        const inspireScore = [];
         for (const r of baseRows) {
           const tn = r.teamNumber;
           const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
-
-          const p1 = c1 / K;
-          const p2 = c2 / K;
-          const p3 = c3 / K;
-
-          // weighted: Inspire 1 > Inspire 2 > Inspire 3
-          const score = 3 * p1 + 2 * p2 + 1 * p3;
-          inspireScore.push({ tn, score });
+          const p1 = c1 / K,
+            p2 = c2 / K,
+            p3 = c3 / K;
+          inspireScore.push({ tn, score: 3 * p1 + 2 * p2 + 1 * p3 });
         }
-
         inspireScore.sort((a, b) => b.score - a.score);
 
         const globalInspire = new Map();
@@ -675,14 +656,13 @@
         const out = new Map();
         for (const r of baseRows) {
           const tn = r.teamNumber;
-
           out.set(tn, {
             pAdvance: wins.get(tn) / K,
-            expPoints: sumPts.get(tn) / K,
-            expAward: sumAwardPts.get(tn) / K,
-            expPlayoff: sumPlayoffPts.get(tn) / K,
-            expAlliance: sumAlliancePts.get(tn) / K,
-            expQual: sumQualPts.get(tn) / K,
+            projPoints: sumPts.get(tn) / K,
+            projAward: sumAwardPts.get(tn) / K,
+            projPlayoff: sumPlayoffPts.get(tn) / K,
+            projAlliance: sumAlliancePts.get(tn) / K,
+            projQual: sumQualPts.get(tn) / K,
 
             modeQual: topKey(modeQual.get(tn)) || "—",
             modeAlliance: topKey(modeAlliance.get(tn)) || "—",
@@ -695,14 +675,15 @@
 
       // ---------- App ----------
       function App() {
-        // ✅ removed "auto load" defaults: start blank, season = current year
+        // ✅ locked season
+        const season = 2025;
+
         const [eventCode, setEventCode] = React.useState("");
-        const [season, setSeason] = React.useState(new Date().getFullYear());
+        const [eventName, setEventName] = React.useState("");
 
         const [loading, setLoading] = React.useState(false);
         const [simLoading, setSimLoading] = React.useState(false);
         const [error, setError] = React.useState(null);
-        const [warnings, setWarnings] = React.useState([]);
 
         const [rows, setRows] = React.useState([]);
 
@@ -727,26 +708,24 @@
         const [otherAwardsCount, setOtherAwardsCount] = React.useState(8);
 
         const [numAlliances, setNumAlliances] = React.useState(8);
-
-        // ✅ Advanced panel toggle for model inputs
         const [showAdvanced, setShowAdvanced] = React.useState(false);
 
         async function onAnalyze() {
           setLoading(true);
           setError(null);
-          setWarnings([]);
+          setEventName("");
+          setRows([]);
 
           try {
             const code = eventCode.trim();
             if (!code) throw new Error("Enter an event code first (e.g., USWIBRQ1).");
-            if (!Number(season)) throw new Error("Enter a valid season year.");
 
-            const dEvent = await gql(eventTeamsQuery(), {
-              season: Number(season),
-              code,
-            });
-            const teams = dEvent?.eventByCode?.teams || [];
-            if (!teams.length) throw new Error("No teams returned for that event/season.");
+            const dEvent = await gql(eventTeamsQuery(), { season, code });
+            const ev = dEvent?.eventByCode;
+            const teams = ev?.teams || [];
+            if (!teams.length) throw new Error("No teams returned for that event.");
+
+            setEventName(ev?.name || "");
 
             const base = teams.map((t) => ({
               teamNumber: t.team.number,
@@ -765,12 +744,13 @@
                 strength: Number.isFinite(strength) ? strength : 0,
                 awardHistoryScore: 0,
 
-                pAdvance: null,
-                expPoints: null,
-                expAward: null,
-                expPlayoff: null,
-                expAlliance: null,
-                expQual: null,
+                // ✅ defaults (so status pill shows for every team)
+                pAdvance: 0,
+                projPoints: null,
+                projAward: null,
+                projPlayoff: null,
+                projAlliance: null,
+                projQual: null,
 
                 modeQual: "—",
                 modeAlliance: "—",
@@ -779,10 +759,10 @@
               };
             });
 
-            const { awardRows, warnings: w } = await fetchAwardsHistoryBestEffort(teamNums);
+            const { awardRows } = await fetchAwardsHistoryBestEffort(teamNums);
 
             const historyKnobs = {
-              eventSeason: Number(season),
+              eventSeason: season,
               seasonDecay: Number(seasonDecay),
               inspireWeight: 1.0,
               thinkWeight: 0.7,
@@ -792,8 +772,6 @@
 
             const histMap = buildAwardHistoryScores(teamNums, awardRows, historyKnobs);
             for (const r of withStrength) r.awardHistoryScore = histMap.get(r.teamNumber) || 0;
-
-            setWarnings(w);
 
             withStrength.sort((a, b) => (b.strength ?? 0) - (a.strength ?? 0));
             setRows(withStrength.map((r, idx) => ({ ...r, rank: idx + 1 })));
@@ -835,14 +813,15 @@
 
             const updated = rows.map((r) => {
               const s = simOut.get(r.teamNumber);
+              const p = Number(s?.pAdvance);
               return {
                 ...r,
-                pAdvance: s?.pAdvance ?? 0,
-                expPoints: s?.expPoints ?? 0,
-                expAward: s?.expAward ?? 0,
-                expPlayoff: s?.expPlayoff ?? 0,
-                expAlliance: s?.expAlliance ?? 0,
-                expQual: s?.expQual ?? 0,
+                pAdvance: Number.isFinite(p) ? p : 0,
+                projPoints: Number(s?.projPoints ?? 0),
+                projAward: Number(s?.projAward ?? 0),
+                projPlayoff: Number(s?.projPlayoff ?? 0),
+                projAlliance: Number(s?.projAlliance ?? 0),
+                projQual: Number(s?.projQual ?? 0),
                 modeQual: s?.modeQual ?? "—",
                 modeAlliance: s?.modeAlliance ?? "—",
                 modePlayoff: s?.modePlayoff ?? "—",
@@ -852,7 +831,7 @@
 
             updated.sort((a, b) => {
               if ((b.pAdvance ?? 0) !== (a.pAdvance ?? 0)) return (b.pAdvance ?? 0) - (a.pAdvance ?? 0);
-              return (b.expPoints ?? 0) - (a.expPoints ?? 0);
+              return (b.projPoints ?? 0) - (a.projPoints ?? 0);
             });
 
             setRows(updated.map((r, idx) => ({ ...r, rank: idx + 1 })));
@@ -863,10 +842,79 @@
           }
         }
 
+        // ✅ publishable status labels: Likely / In contention / Unlikely
+        function statusFor(p) {
+          const x = Number(p);
+          const v = Number.isFinite(x) ? x : 0;
+
+          if (v >= 0.67) {
+            return { label: "Likely", cls: "border-emerald-400/20 bg-emerald-500/10 text-emerald-200" };
+          }
+          if (v >= 0.2) {
+            return { label: "In the mix", cls: "border-sky-400/20 bg-sky-500/10 text-sky-200" };
+          }
+          return { label: "Unlikely", cls: "border-white/10 bg-white/5 text-white/70" };
+        }
+
+        function exportCSV() {
+          if (!rows.length) return;
+          const headers = [
+            "Rank",
+            "TeamNumber",
+            "TeamName",
+            "Strength",
+            "AwardHistory",
+            "ProjPoints",
+            "AdvanceChance",
+            "ProjQual",
+            "ProjAlliance",
+            "ProjPlayoff",
+            "ProjAwards",
+            "Status",
+          ];
+          const lines = [headers.join(",")];
+
+          for (const r of rows) {
+            const st = statusFor(r.pAdvance);
+            const row = [
+              r.rank,
+              r.teamNumber,
+              `"${String(r.teamName || "").replaceAll('"', '""')}"`,
+              fmtNum(r.strength, 2),
+              fmtNum(r.awardHistoryScore, 2),
+              fmtNum(r.projPoints, 1),
+              fmtPct(r.pAdvance),
+              fmtNum(r.projQual, 1),
+              fmtNum(r.projAlliance, 1),
+              fmtNum(r.projPlayoff, 1),
+              fmtNum(r.projAward, 1),
+              `"${st.label}"`,
+            ];
+            lines.push(row.join(","));
+          }
+
+          const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `ftc-advancement-${eventCode.trim() || "event"}.csv`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }
+
         const cellWithMode = (val, mode, digits = 1) => {
           if (val == null) return "—";
           return `${fmtNum(val, digits)} (${mode || "—"})`;
         };
+
+        // summary metrics
+        const sortedByP = rows.slice().sort((a, b) => (b.pAdvance ?? 0) - (a.pAdvance ?? 0));
+        const topTeam = sortedByP[0] || null;
+        const cutoffTeam = rows.length ? sortedByP[Math.max(0, advanceSlots - 1)] : null;
+        const avgProj = rows.length ? mean(rows.map((r) => Number(r.projPoints || 0))) : null;
+        const inspirePick = rows.length ? rows.find((r) => String(r.modeAwards || "").startsWith("Inspire")) : null;
 
         return e(
           "div",
@@ -888,8 +936,9 @@
               e(
                 "p",
                 { className: "mt-3 text-sm text-white/70" },
-                "Future event prediction: strength + award history → simulate advancement points → P(advance)."
+                "This dashboard estimates projected advancement points and chances by simulating qualifications, alliance selection, playoffs, and judged awards using FTC Scout data (Season 2025)."
               ),
+              eventName ? e("div", { className: "mt-3 text-xs text-white/55" }, `Event: ${eventName}`) : null,
 
               e(
                 "div",
@@ -904,13 +953,6 @@
                   className: "w-full bg-transparent text-sm outline-none placeholder:text-white/30",
                   placeholder: "Event code (e.g., USWIBRQ1)",
                 }),
-                e("input", {
-                  type: "number",
-                  value: season,
-                  onChange: (ev) => setSeason(Number(ev.target.value || 0)),
-                  className:
-                    "w-full sm:w-28 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                }),
                 e(
                   "button",
                   {
@@ -923,14 +965,6 @@
                 )
               ),
 
-              warnings.length
-                ? e(
-                    "div",
-                    { className: "mx-auto mt-3 max-w-2xl text-left text-xs text-white/50" },
-                    warnings.slice(0, 6).map((w, i) => e("div", { key: i }, "• ", w))
-                  )
-                : null,
-
               error
                 ? e(
                     "div",
@@ -938,6 +972,40 @@
                     error
                   )
                 : null
+            ),
+
+            // Summary cards
+            e(
+              "div",
+              { className: "mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" },
+              e(
+                "div",
+                { className: "rounded-2xl border border-white/10 bg-black/20 p-4" },
+                e("div", { className: "text-xs text-white/60" }, "Most likely to advance"),
+                e("div", { className: "mt-1 text-lg font-semibold" }, topTeam ? `#${topTeam.teamNumber}` : "—"),
+                e("div", { className: "mt-1 text-sm text-white/70" }, topTeam ? fmtPct(topTeam.pAdvance) : "—")
+              ),
+              e(
+                "div",
+                { className: "rounded-2xl border border-white/10 bg-black/20 p-4" },
+                e("div", { className: "text-xs text-white/60" }, `Projected cutoff (Top ${advanceSlots})`),
+                e("div", { className: "mt-1 text-lg font-semibold" }, cutoffTeam ? `#${cutoffTeam.teamNumber}` : "—"),
+                e("div", { className: "mt-1 text-sm text-white/70" }, cutoffTeam ? fmtNum(cutoffTeam.projPoints, 1) + " pts" : "—")
+              ),
+              e(
+                "div",
+                { className: "rounded-2xl border border-white/10 bg-black/20 p-4" },
+                e("div", { className: "text-xs text-white/60" }, "Average projected points"),
+                e("div", { className: "mt-1 text-lg font-semibold" }, avgProj == null ? "—" : fmtNum(avgProj, 1)),
+                e("div", { className: "mt-1 text-sm text-white/70" }, rows.length ? `${rows.length} teams` : "—")
+              ),
+              e(
+                "div",
+                { className: "rounded-2xl border border-white/10 bg-black/20 p-4" },
+                e("div", { className: "text-xs text-white/60" }, "Most likely Inspire"),
+                e("div", { className: "mt-1 text-lg font-semibold" }, inspirePick ? `#${inspirePick.teamNumber}` : "—"),
+                e("div", { className: "mt-1 text-sm text-white/70" }, inspirePick ? inspirePick.modeAwards : "—")
+              )
             ),
 
             e(
@@ -950,13 +1018,33 @@
                 { className: "lg:col-span-2" },
                 e(
                   "div",
-                  { className: "mb-3 flex items-center justify-between" },
+                  { className: "mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between" },
                   e("h2", { className: "text-lg font-semibold" }, "Event Analysis"),
                   e(
                     "div",
-                    { className: "rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70" },
-                    rows.length ? `${rows.length} Teams Found` : "No teams loaded"
+                    { className: "flex items-center gap-2" },
+                    e(
+                      "button",
+                      {
+                        type: "button",
+                        onClick: exportCSV,
+                        disabled: !rows.length,
+                        className:
+                          "rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50",
+                      },
+                      "Export CSV"
+                    ),
+                    e(
+                      "div",
+                      { className: "rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70" },
+                      rows.length ? `${rows.length} Teams` : "No teams loaded"
+                    )
                   )
+                ),
+                e(
+                  "div",
+                  { className: "mb-3 rounded-2xl border border-white/10 bg-black/20 p-3 text-xs text-white/60" },
+                  "Legend: Proj. values are averages across simulations. Text in parentheses is the most common (mode) outcome label."
                 ),
                 e(
                   "div",
@@ -977,14 +1065,15 @@
                             "Rank",
                             "Team #",
                             "Team Name",
+                            "Status",
                             "Strength",
                             "Award History",
-                            "Exp. Points",
+                            "Proj. Points",
                             "Adv. Chance",
-                            "Exp. Qual",
-                            "Exp. Alliance",
-                            "Exp. Playoff",
-                            "Exp. Awards",
+                            "Proj. Qual",
+                            "Proj. Alliance",
+                            "Proj. Playoff",
+                            "Proj. Awards",
                           ].map((h) => e("th", { key: h, className: "px-3 py-3 whitespace-nowrap" }, h))
                         )
                       ),
@@ -992,17 +1081,23 @@
                         "tbody",
                         { className: "divide-y divide-white/5" },
                         rows.length
-                          ? rows.map((r) =>
-                              e(
+                          ? rows.map((r) => {
+                              const st = statusFor(r.pAdvance);
+                              return e(
                                 "tr",
                                 { key: r.teamNumber, className: "hover:bg-white/5" },
                                 e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, r.rank),
+                                e("td", { className: "px-3 py-3 font-mono text-sky-300 whitespace-nowrap" }, r.teamNumber),
+                                e("td", { className: "px-3 py-3 font-medium" }, r.teamName),
                                 e(
                                   "td",
-                                  { className: "px-3 py-3 font-mono text-sky-300 whitespace-nowrap" },
-                                  r.teamNumber
+                                  { className: "px-3 py-3 whitespace-nowrap" },
+                                  e(
+                                    "span",
+                                    { className: `inline-flex items-center rounded-full border px-2 py-0.5 text-xs ${st.cls}` },
+                                    st.label
+                                  )
                                 ),
-                                e("td", { className: "px-3 py-3 font-medium" }, r.teamName),
                                 e(
                                   "td",
                                   { className: "px-3 py-3 whitespace-nowrap" },
@@ -1015,16 +1110,8 @@
                                     fmtNum(r.strength, 2)
                                   )
                                 ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  fmtNum(r.awardHistoryScore, 2)
-                                ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  r.expPoints == null ? "—" : fmtNum(r.expPoints, 1)
-                                ),
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, fmtNum(r.awardHistoryScore, 2)),
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, r.projPoints == null ? "—" : fmtNum(r.projPoints, 1)),
                                 e(
                                   "td",
                                   { className: "px-3 py-3 whitespace-nowrap" },
@@ -1037,35 +1124,19 @@
                                     fmtPct(r.pAdvance)
                                   )
                                 ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  cellWithMode(r.expQual, r.modeQual, 1)
-                                ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  cellWithMode(r.expAlliance, r.modeAlliance, 1)
-                                ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  cellWithMode(r.expPlayoff, r.modePlayoff, 1)
-                                ),
-                                e(
-                                  "td",
-                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
-                                  cellWithMode(r.expAward, r.modeAwards, 1)
-                                )
-                              )
-                            )
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, cellWithMode(r.projQual, r.modeQual, 1)),
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, cellWithMode(r.projAlliance, r.modeAlliance, 1)),
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, cellWithMode(r.projPlayoff, r.modePlayoff, 1)),
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, cellWithMode(r.projAward, r.modeAwards, 1))
+                              );
+                            })
                           : e(
                               "tr",
                               null,
                               e(
                                 "td",
-                                { colSpan: 11, className: "px-4 py-10 text-center text-white/50" },
-                                "Enter an event code + season and click Analyze."
+                                { colSpan: 12, className: "px-4 py-10 text-center text-white/50" },
+                                "Enter an event code and click Analyze."
                               )
                             )
                       )
@@ -1082,22 +1153,8 @@
                 e(
                   "div",
                   { className: "rounded-2xl border border-white/10 bg-black/20 p-5" },
-                  e(
-                    "div",
-                    { className: "flex items-center gap-2" },
-                    e(
-                      "span",
-                      { className: "inline-flex h-7 w-7 items-center justify-center rounded-lg bg-sky-500/15" },
-                      "▶️"
-                    ),
-                    e("div", { className: "font-semibold" }, "Run Simulation")
-                  ),
-                  e(
-                    "p",
-                    { className: "mt-2 text-sm text-white/65" },
-                    "Simulates qual ranks, alliance draft, playoffs, and judged awards."
-                  ),
-
+                  e("div", { className: "font-semibold" }, "Run Simulation"),
+                  e("p", { className: "mt-2 text-sm text-white/65" }, "Simulates an event many times to estimate projected points and advancement chances."),
                   e(
                     "div",
                     { className: "mt-4 grid grid-cols-2 gap-3" },
@@ -1110,8 +1167,7 @@
                         min: 1,
                         value: advanceSlots,
                         onChange: (ev) => setAdvanceSlots(Math.max(1, Number(ev.target.value || 1))),
-                        className:
-                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                       })
                     ),
                     e(
@@ -1124,12 +1180,10 @@
                         step: 100,
                         value: sims,
                         onChange: (ev) => setSims(Math.max(200, Number(ev.target.value || 5000))),
-                        className:
-                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                       })
                     )
                   ),
-
                   e(
                     "div",
                     { className: "mt-3 grid grid-cols-2 gap-3" },
@@ -1143,8 +1197,7 @@
                         max: 16,
                         value: numAlliances,
                         onChange: (ev) => setNumAlliances(clamp(Number(ev.target.value || 8), 2, 16)),
-                        className:
-                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                       })
                     ),
                     e(
@@ -1157,31 +1210,21 @@
                         max: 12,
                         value: otherAwardsCount,
                         onChange: (ev) => setOtherAwardsCount(clamp(Number(ev.target.value || 8), 0, 12)),
-                        className:
-                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                       })
                     )
                   ),
-
                   e(
                     "div",
-                    {
-                      className:
-                        "mt-4 flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-3 py-3",
-                    },
+                    { className: "mt-4 flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-3 py-3" },
                     e(
                       "div",
                       null,
                       e("div", { className: "text-sm font-semibold" }, "Use Award History"),
-                      e("div", { className: "text-xs text-white/60" }, "Boosts awards using past Inspire/Think/etc.")
+                      e("div", { className: "text-xs text-white/60" }, "Boosts awards using past award performance.")
                     ),
-                    e("input", {
-                      type: "checkbox",
-                      checked: useAwards,
-                      onChange: (ev) => setUseAwards(ev.target.checked),
-                    })
+                    e("input", { type: "checkbox", checked: useAwards, onChange: (ev) => setUseAwards(ev.target.checked) })
                   ),
-
                   e(
                     "button",
                     {
@@ -1194,7 +1237,6 @@
                   )
                 ),
 
-                // ✅ ADVANCED (collapsible) replaces "Model Inputs"
                 e(
                   "div",
                   { className: "rounded-2xl border border-white/10 bg-black/20 p-5" },
@@ -1213,12 +1255,7 @@
                       showAdvanced ? "Hide" : "Show"
                     )
                   ),
-                  e(
-                    "p",
-                    { className: "mt-2 text-sm text-white/65" },
-                    "Optional tuning knobs. Keep hidden when sharing the site."
-                  ),
-
+                  e("p", { className: "mt-2 text-sm text-white/65" }, "Optional tuning knobs (hidden by default)."),
                   showAdvanced
                     ? e(
                         "div",
@@ -1235,8 +1272,7 @@
                               step: "0.05",
                               value: awardA,
                               onChange: (ev) => setAwardA(Number(ev.target.value || 0)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           ),
                           e(
@@ -1248,12 +1284,10 @@
                               step: "0.05",
                               value: awardB,
                               onChange: (ev) => setAwardB(Number(ev.target.value || 0)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           )
                         ),
-
                         e(
                           "div",
                           { className: "grid grid-cols-2 gap-3" },
@@ -1266,8 +1300,7 @@
                               step: "0.1",
                               value: awardTemp,
                               onChange: (ev) => setAwardTemp(Number(ev.target.value || 1)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           ),
                           e(
@@ -1279,12 +1312,10 @@
                               step: "0.1",
                               value: historyScale,
                               onChange: (ev) => setHistoryScale(Number(ev.target.value || 1.5)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           )
                         ),
-
                         e(
                           "div",
                           { className: "grid grid-cols-2 gap-3" },
@@ -1297,8 +1328,7 @@
                               step: "0.05",
                               value: seasonDecay,
                               onChange: (ev) => setSeasonDecay(Number(ev.target.value || 0.8)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           ),
                           e(
@@ -1310,12 +1340,10 @@
                               step: "0.05",
                               value: awardNoise,
                               onChange: (ev) => setAwardNoise(Number(ev.target.value || 0.2)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           )
                         ),
-
                         e(
                           "div",
                           { className: "grid grid-cols-2 gap-3" },
@@ -1328,8 +1356,7 @@
                               step: "0.1",
                               value: qualNoise,
                               onChange: (ev) => setQualNoise(Number(ev.target.value || 0.9)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           ),
                           e(
@@ -1341,12 +1368,10 @@
                               step: "0.1",
                               value: draftNoise,
                               onChange: (ev) => setDraftNoise(Number(ev.target.value || 0.9)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           )
                         ),
-
                         e(
                           "div",
                           { className: "grid grid-cols-2 gap-3" },
@@ -1359,8 +1384,7 @@
                               step: "0.1",
                               value: playoffNoise,
                               onChange: (ev) => setPlayoffNoise(Number(ev.target.value || 0.4)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           ),
                           e(
@@ -1372,8 +1396,7 @@
                               step: "0.1",
                               value: playoffK,
                               onChange: (ev) => setPlayoffK(Number(ev.target.value || 0.9)),
-                              className:
-                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                              className: "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
                             })
                           )
                         )
