@@ -592,7 +592,7 @@
 
         // Inspire tracking to label Inspire 1/2/3 when it actually happens often
         const inspireCounts = new Map(); // teamNumber -> [c1,c2,c3]
-        const inspireAny = new Map();    // teamNumber -> count (any inspire)
+        const inspireAny = new Map(); // teamNumber -> count (any inspire)
 
         // still keep awards mode for non-inspire label fallback
         const modeAwardsFallback = new Map();
@@ -648,44 +648,33 @@
             wins.set(tn, wins.get(tn) + 1);
           }
         }
-	// ---- GLOBAL INSPIRE TAGS (exactly one of each) ----
-const inspireScore = []; // [{ tn, score }]
 
-for (const r of baseRows) {
-  const tn = r.teamNumber;
-  const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
+        // ---- GLOBAL INSPIRE TAGS (exactly one of each) ----
+        const inspireScore = []; // [{ tn, score }]
 
-  const p1 = c1 / K;
-  const p2 = c2 / K;
-  const p3 = c3 / K;
+        for (const r of baseRows) {
+          const tn = r.teamNumber;
+          const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
 
-  // weighted: Inspire 1 > Inspire 2 > Inspire 3
-  const score = 3 * p1 + 2 * p2 + 1 * p3;
-  inspireScore.push({ tn, score });
-}
+          const p1 = c1 / K;
+          const p2 = c2 / K;
+          const p3 = c3 / K;
 
-inspireScore.sort((a, b) => b.score - a.score);
+          // weighted: Inspire 1 > Inspire 2 > Inspire 3
+          const score = 3 * p1 + 2 * p2 + 1 * p3;
+          inspireScore.push({ tn, score });
+        }
 
-const globalInspire = new Map();
-if (inspireScore[0]?.score > 0) globalInspire.set(inspireScore[0].tn, "Inspire 1");
-if (inspireScore[1]?.score > 0) globalInspire.set(inspireScore[1].tn, "Inspire 2");
-if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3");
-	
+        inspireScore.sort((a, b) => b.score - a.score);
+
+        const globalInspire = new Map();
+        if (inspireScore[0]?.score > 0) globalInspire.set(inspireScore[0].tn, "Inspire 1");
+        if (inspireScore[1]?.score > 0) globalInspire.set(inspireScore[1].tn, "Inspire 2");
+        if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3");
+
         const out = new Map();
         for (const r of baseRows) {
           const tn = r.teamNumber;
-          const pInspire = (inspireAny.get(tn) || 0) / K;
-          const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
-
-          // choose which inspire place is most common for THIS team
-          let bestPlace = 1;
-          if (c2 >= c1 && c2 >= c3) bestPlace = 2;
-          else if (c3 >= c1 && c3 >= c2) bestPlace = 3;
-
-          // show Inspire label only if it happens "often enough"
-          const inspireThreshold = 0.35; // tweakable; 0.2–0.3 works well
-          const modeAwards =
-            pInspire >= inspireThreshold ? `Inspire ${bestPlace}` : (topKey(modeAwardsFallback.get(tn)) || "—");
 
           out.set(tn, {
             pAdvance: wins.get(tn) / K,
@@ -706,8 +695,9 @@ if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3
 
       // ---------- App ----------
       function App() {
-        const [eventCode, setEventCode] = React.useState("USWIBRQ1");
-        const [season, setSeason] = React.useState(2025);
+        // ✅ removed "auto load" defaults: start blank, season = current year
+        const [eventCode, setEventCode] = React.useState("");
+        const [season, setSeason] = React.useState(new Date().getFullYear());
 
         const [loading, setLoading] = React.useState(false);
         const [simLoading, setSimLoading] = React.useState(false);
@@ -738,15 +728,22 @@ if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3
 
         const [numAlliances, setNumAlliances] = React.useState(8);
 
+        // ✅ Advanced panel toggle for model inputs
+        const [showAdvanced, setShowAdvanced] = React.useState(false);
+
         async function onAnalyze() {
           setLoading(true);
           setError(null);
           setWarnings([]);
 
           try {
+            const code = eventCode.trim();
+            if (!code) throw new Error("Enter an event code first (e.g., USWIBRQ1).");
+            if (!Number(season)) throw new Error("Enter a valid season year.");
+
             const dEvent = await gql(eventTeamsQuery(), {
               season: Number(season),
-              code: eventCode.trim(),
+              code,
             });
             const teams = dEvent?.eventByCode?.teams || [];
             if (!teams.length) throw new Error("No teams returned for that event/season.");
@@ -883,19 +880,6 @@ if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3
           e(
             "div",
             { className: "relative mx-auto max-w-6xl px-6 py-10" },
-
-            e(
-              "div",
-              { className: "flex justify-end" },
-              e(
-                "button",
-                {
-                  className: "h-10 w-10 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 transition",
-                  title: "Settings",
-                },
-                "⚙️"
-              )
-            ),
 
             e(
               "div",
@@ -1210,170 +1194,191 @@ if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3
                   )
                 ),
 
+                // ✅ ADVANCED (collapsible) replaces "Model Inputs"
                 e(
                   "div",
                   { className: "rounded-2xl border border-white/10 bg-black/20 p-5" },
-                  e("div", { className: "font-semibold" }, "Model Inputs"),
-                  e("p", { className: "mt-2 text-sm text-white/65" }, "Safe knobs to tweak."),
-
                   e(
                     "div",
-                    { className: "mt-4 space-y-3" },
+                    { className: "flex items-center justify-between" },
+                    e("div", { className: "font-semibold" }, "Advanced"),
                     e(
-                      "div",
-                      { className: "grid grid-cols-2 gap-3" },
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Awards: Strength weight (a)"),
-                        e("input", {
-                          type: "number",
-                          step: "0.05",
-                          value: awardA,
-                          onChange: (ev) => setAwardA(Number(ev.target.value || 0)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      ),
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Awards: History weight (b)"),
-                        e("input", {
-                          type: "number",
-                          step: "0.05",
-                          value: awardB,
-                          onChange: (ev) => setAwardB(Number(ev.target.value || 0)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      )
-                    ),
-
-                    e(
-                      "div",
-                      { className: "grid grid-cols-2 gap-3" },
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Awards temperature"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: awardTemp,
-                          onChange: (ev) => setAwardTemp(Number(ev.target.value || 1)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      ),
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "History boost scale"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: historyScale,
-                          onChange: (ev) => setHistoryScale(Number(ev.target.value || 1.5)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      )
-                    ),
-
-                    e(
-                      "div",
-                      { className: "grid grid-cols-2 gap-3" },
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Season decay (history)"),
-                        e("input", {
-                          type: "number",
-                          step: "0.05",
-                          value: seasonDecay,
-                          onChange: (ev) => setSeasonDecay(Number(ev.target.value || 0.8)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      ),
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Awards noise"),
-                        e("input", {
-                          type: "number",
-                          step: "0.05",
-                          value: awardNoise,
-                          onChange: (ev) => setAwardNoise(Number(ev.target.value || 0.2)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      )
-                    ),
-
-                    e(
-                      "div",
-                      { className: "grid grid-cols-2 gap-3" },
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Qual noise"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: qualNoise,
-                          onChange: (ev) => setQualNoise(Number(ev.target.value || 0.9)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      ),
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Draft noise"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: draftNoise,
-                          onChange: (ev) => setDraftNoise(Number(ev.target.value || 0.9)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      )
-                    ),
-
-                    e(
-                      "div",
-                      { className: "grid grid-cols-2 gap-3" },
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Playoff noise"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: playoffNoise,
-                          onChange: (ev) => setPlayoffNoise(Number(ev.target.value || 0.4)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      ),
-                      e(
-                        "div",
-                        null,
-                        e("label", { className: "text-xs text-white/60" }, "Playoff k (randomness)"),
-                        e("input", {
-                          type: "number",
-                          step: "0.1",
-                          value: playoffK,
-                          onChange: (ev) => setPlayoffK(Number(ev.target.value || 0.9)),
-                          className:
-                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
-                        })
-                      )
+                      "button",
+                      {
+                        type: "button",
+                        onClick: () => setShowAdvanced((v) => !v),
+                        className:
+                          "rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/80 hover:bg-white/10 transition",
+                      },
+                      showAdvanced ? "Hide" : "Show"
                     )
-                  )
+                  ),
+                  e(
+                    "p",
+                    { className: "mt-2 text-sm text-white/65" },
+                    "Optional tuning knobs. Keep hidden when sharing the site."
+                  ),
+
+                  showAdvanced
+                    ? e(
+                        "div",
+                        { className: "mt-4 space-y-3" },
+                        e(
+                          "div",
+                          { className: "grid grid-cols-2 gap-3" },
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Awards: Strength weight (a)"),
+                            e("input", {
+                              type: "number",
+                              step: "0.05",
+                              value: awardA,
+                              onChange: (ev) => setAwardA(Number(ev.target.value || 0)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          ),
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Awards: History weight (b)"),
+                            e("input", {
+                              type: "number",
+                              step: "0.05",
+                              value: awardB,
+                              onChange: (ev) => setAwardB(Number(ev.target.value || 0)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          )
+                        ),
+
+                        e(
+                          "div",
+                          { className: "grid grid-cols-2 gap-3" },
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Awards temperature"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: awardTemp,
+                              onChange: (ev) => setAwardTemp(Number(ev.target.value || 1)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          ),
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "History boost scale"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: historyScale,
+                              onChange: (ev) => setHistoryScale(Number(ev.target.value || 1.5)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          )
+                        ),
+
+                        e(
+                          "div",
+                          { className: "grid grid-cols-2 gap-3" },
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Season decay (history)"),
+                            e("input", {
+                              type: "number",
+                              step: "0.05",
+                              value: seasonDecay,
+                              onChange: (ev) => setSeasonDecay(Number(ev.target.value || 0.8)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          ),
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Awards noise"),
+                            e("input", {
+                              type: "number",
+                              step: "0.05",
+                              value: awardNoise,
+                              onChange: (ev) => setAwardNoise(Number(ev.target.value || 0.2)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          )
+                        ),
+
+                        e(
+                          "div",
+                          { className: "grid grid-cols-2 gap-3" },
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Qual noise"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: qualNoise,
+                              onChange: (ev) => setQualNoise(Number(ev.target.value || 0.9)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          ),
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Draft noise"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: draftNoise,
+                              onChange: (ev) => setDraftNoise(Number(ev.target.value || 0.9)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          )
+                        ),
+
+                        e(
+                          "div",
+                          { className: "grid grid-cols-2 gap-3" },
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Playoff noise"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: playoffNoise,
+                              onChange: (ev) => setPlayoffNoise(Number(ev.target.value || 0.4)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          ),
+                          e(
+                            "div",
+                            null,
+                            e("label", { className: "text-xs text-white/60" }, "Playoff k (randomness)"),
+                            e("input", {
+                              type: "number",
+                              step: "0.1",
+                              value: playoffK,
+                              onChange: (ev) => setPlayoffK(Number(ev.target.value || 0.9)),
+                              className:
+                                "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                            })
+                          )
+                        )
+                      )
+                    : null
                 )
               )
             )
