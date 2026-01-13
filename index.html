@@ -1,0 +1,1387 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>FTC Advancement (Prototype)</title>
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  </head>
+
+  <body class="bg-[#070814]">
+    <div id="root"></div>
+
+    <script>
+      const e = React.createElement;
+      const FTCSCOUT_GQL = "https://api.ftcscout.org/graphql";
+
+      async function gql(query, variables) {
+        const res = await fetch(FTCSCOUT_GQL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, variables }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(json)}`);
+        if (json.errors?.length) throw new Error(json.errors.map((x) => x.message).join("\n"));
+        return json.data;
+      }
+
+      // ---------- formatting ----------
+      const fmtPct = (p) => (p == null || Number.isNaN(p) ? "—" : `${Math.round(p * 1000) / 10}%`);
+      const fmtNum = (x, digits = 2) => {
+        if (x == null || Number.isNaN(x)) return "—";
+        const d = 10 ** digits;
+        return `${Math.round(x * d) / d}`;
+      };
+
+      // ---------- math ----------
+      function randn() {
+        let u = 0,
+          v = 0;
+        while (u === 0) u = Math.random();
+        while (v === 0) v = Math.random();
+        return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+      }
+      function mean(arr) {
+        if (!arr.length) return 0;
+        return arr.reduce((a, b) => a + b, 0) / arr.length;
+      }
+      function std(arr) {
+        if (arr.length < 2) return 1;
+        const m = mean(arr);
+        const v = arr.reduce((s, x) => s + (x - m) ** 2, 0) / (arr.length - 1);
+        return Math.sqrt(Math.max(v, 1e-9));
+      }
+      function clamp(x, a, b) {
+        return Math.max(a, Math.min(b, x));
+      }
+      function normalizeArray(values) {
+        const m = mean(values);
+        const sd = std(values);
+        return values.map((x) => (x - m) / sd);
+      }
+
+      // mode helpers
+      function inc(map, key) {
+        map.set(key, (map.get(key) || 0) + 1);
+      }
+      function topKey(map) {
+        let bestK = null,
+          bestV = -1;
+        for (const [k, v] of map.entries()) {
+          if (v > bestV) {
+            bestV = v;
+            bestK = k;
+          }
+        }
+        return bestK;
+      }
+
+      // invErf approximation for qual point curve
+      function invErf(x) {
+        const xx = clamp(x, -0.999999, 0.999999);
+        const a = 0.147;
+        const ln = Math.log(1 - xx * xx);
+        const first = 2 / (Math.PI * a) + ln / 2;
+        const second = ln / a;
+        const inside = first * first - second;
+        return Math.sign(xx) * Math.sqrt(Math.sqrt(inside) - first);
+      }
+
+      // Qualification points from whitepaper formula
+      function qualPoints(R, N, alpha = 1.07) {
+        const num = N - 2 * R + 2;
+        const den = alpha * N;
+        const t = num / den;
+        const scale = 7 / invErf(1 / alpha);
+        const pts = Math.ceil(invErf(t) * scale + 9);
+        return clamp(pts, 2, 16);
+      }
+
+      function allianceLeadPoints(allianceNumber) {
+        return clamp(21 - allianceNumber, 0, 20);
+      }
+      function draftAcceptancePoints(acceptNumber) {
+        return clamp(21 - acceptNumber, 0, 20);
+      }
+
+      function playoffPoints(place) {
+        if (place === 1) return 40;
+        if (place === 2) return 20;
+        if (place === 3) return 10;
+        if (place === 4) return 5;
+        return 0;
+      }
+
+      function inspirePoints(place) {
+        if (place === 1) return 60;
+        if (place === 2) return 30;
+        if (place === 3) return 15;
+        return 0;
+      }
+      function otherAwardPoints(place) {
+        if (place === 1) return 12;
+        if (place === 2) return 6;
+        if (place === 3) return 3;
+        return 0;
+      }
+
+      function softmax(scores, temp = 1.0) {
+        const t = Math.max(0.05, temp);
+        const mx = Math.max(...scores);
+        const exps = scores.map((s) => Math.exp((s - mx) / t));
+        const sum = exps.reduce((a, b) => a + b, 0) || 1;
+        return exps.map((v) => v / sum);
+      }
+      function sampleFromProbs(items, probs) {
+        let r = Math.random();
+        for (let i = 0; i < items.length; i++) {
+          r -= probs[i];
+          if (r <= 0) return items[i];
+        }
+        return items[items.length - 1];
+      }
+
+      // ---------- GraphQL queries ----------
+      function eventTeamsQuery() {
+        return `
+          query EventTeams($season: Int!, $code: String!) {
+            eventByCode(season: $season, code: $code) {
+              code
+              name
+              teams { team { number name } }
+            }
+          }
+        `;
+      }
+
+      function buildBatchTeamQuickStatsQuery(season, teamNumbers) {
+        const blocks = teamNumbers
+          .map(
+            (n, i) => `
+            t${i}: teamByNumber(number: ${Number(n)}) {
+              number
+              name
+              quickStats(season: ${Number(season)}) { tot { value rank } }
+            }
+          `
+          )
+          .join("\n");
+        return `query { ${blocks} }`;
+      }
+
+      // ---------- schema introspection ----------
+      async function getTypeFields(typeName) {
+        const q = `
+          query($name: String!) {
+            __type(name: $name) {
+              fields {
+                name
+                type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+              }
+            }
+          }
+        `;
+        const d = await gql(q, { name: typeName });
+        return d?.__type?.fields || [];
+      }
+      function unwrapNamed(typeObj) {
+        let t = typeObj;
+        while (t && t.ofType) t = t.ofType;
+        return t?.name || null;
+      }
+
+      // ---------- award history fetch (schema-adaptive) ----------
+      async function fetchAwardsHistoryBestEffort(teamNumbers) {
+        const warnings = [];
+        const awardRows = [];
+
+        let teamFields = [];
+        try {
+          teamFields = await getTypeFields("Team");
+        } catch (err) {
+          warnings.push("Could not introspect Team type; award history disabled.");
+          return { awardRows, warnings };
+        }
+
+        const awardField = teamFields.find((f) => /award/i.test(f.name));
+        if (!awardField) {
+          warnings.push("No awards field found on Team; award history disabled.");
+          return { awardRows, warnings };
+        }
+
+        const awardFieldName = awardField.name;
+        const awardTypeName = unwrapNamed(awardField.type);
+
+        const scalarNames = new Set(["String", "Int", "Float", "Boolean", "ID"]);
+
+        async function buildSelection(typeName, depth = 2, seen = new Set()) {
+          if (!typeName || depth <= 0) return "";
+          if (seen.has(typeName)) return "";
+          seen.add(typeName);
+
+          let fields = [];
+          try {
+            fields = await getTypeFields(typeName);
+          } catch {
+            return "";
+          }
+
+          const parts = [];
+          for (const f of fields) {
+            const named = unwrapNamed(f.type);
+            if (!named) continue;
+
+            if (scalarNames.has(named)) {
+              parts.push(f.name);
+            } else if (depth > 1) {
+              const sub = await buildSelection(named, depth - 1, new Set(seen));
+              if (sub) parts.push(`${f.name} { ${sub} }`);
+            }
+          }
+          return parts.join(" ");
+        }
+
+        let selection = "";
+        if (awardTypeName) selection = await buildSelection(awardTypeName, 2);
+
+        if (!selection) {
+          warnings.push(`Found Team.${awardFieldName} but couldn't build a readable selection; award history disabled.`);
+          return { awardRows, warnings };
+        }
+
+        const blocks = teamNumbers
+          .map(
+            (tn, i) => `
+              t${i}: teamByNumber(number: ${Number(tn)}) {
+                number
+                ${awardFieldName} { ${selection} }
+              }
+            `
+          )
+          .join("\n");
+
+        const q = `query { ${blocks} }`;
+
+        let data;
+        try {
+          data = await gql(q, {});
+        } catch (err) {
+          warnings.push(`Tried Team.${awardFieldName} but query failed; award history disabled.`);
+          warnings.push(String(err.message || err));
+          return { awardRows, warnings };
+        }
+
+        function pickAny(obj, keys) {
+          for (const k of keys) if (obj && obj[k] != null) return obj[k];
+          return null;
+        }
+
+        for (let i = 0; i < teamNumbers.length; i++) {
+          const node = data?.[`t${i}`];
+          const list = node?.[awardFieldName];
+          if (!Array.isArray(list)) continue;
+
+          for (const item of list) {
+            const awardName =
+              pickAny(item, ["awardName", "name", "title"]) ??
+              pickAny(item?.award, ["awardName", "name", "title"]) ??
+              "";
+
+            const place =
+              pickAny(item, ["place", "placement", "rank", "position"]) ??
+              pickAny(item?.result, ["place", "placement", "rank"]) ??
+              1;
+
+            const season =
+              pickAny(item, ["season", "year"]) ??
+              pickAny(item?.event, ["season", "year"]) ??
+              null;
+
+            const eventName =
+              pickAny(item, ["eventName"]) ??
+              pickAny(item?.event, ["name", "eventName", "code"]) ??
+              "";
+
+            const eventType =
+              pickAny(item, ["eventType", "eventLevel", "level", "type"]) ??
+              pickAny(item?.event, ["type", "level", "eventType", "eventLevel", "name"]) ??
+              "";
+
+            awardRows.push({
+              teamNumber: Number(teamNumbers[i]),
+              season: season != null ? Number(season) : null,
+              awardName: String(awardName || ""),
+              place: Number(place || 1),
+              eventName: String(eventName || ""),
+              eventType: String(eventType || ""),
+            });
+          }
+        }
+
+        warnings.push(`Award history loaded from Team.${awardFieldName}.`);
+        return { awardRows, warnings };
+      }
+
+      // ---------- award scoring ----------
+      function guessTierWeight(eventNameOrType, tierWeights) {
+        const s = String(eventNameOrType || "").toLowerCase();
+        if (s.includes("world") || s.includes("championship") || s.includes("premier")) return tierWeights.champs;
+        if (s.includes("state") || s.includes("regional") || s.includes("region")) return tierWeights.state;
+        return tierWeights.qual;
+      }
+
+      function buildAwardHistoryScores(teamNums, awardRows, knobs) {
+        const out = new Map();
+        for (const tn of teamNums) out.set(tn, 0);
+
+        const nowSeason = Number(knobs.eventSeason);
+
+        for (const row of awardRows) {
+          const teamNumber = Number(row.teamNumber);
+          if (!out.has(teamNumber)) continue;
+
+          const season = row.season != null ? Number(row.season) : nowSeason;
+          const seasonsAgo = Math.max(0, nowSeason - season);
+          const seasonDecay = Math.pow(knobs.seasonDecay, seasonsAgo);
+
+          const awardName = String(row.awardName || "");
+          const isInspire = awardName.toLowerCase().includes("inspire");
+          const isThink = awardName.toLowerCase().includes("think");
+
+          const place = Number(row.place || 1);
+          const placementWeight = place === 1 ? 1.0 : place === 2 ? 0.5 : place === 3 ? 0.25 : 0.15;
+
+          const awardTypeWeight = isInspire ? knobs.inspireWeight : isThink ? knobs.thinkWeight : knobs.otherAwardTypeWeight;
+
+          const tierKey = row.eventType || row.eventName || "";
+          const tierWeight = guessTierWeight(tierKey, knobs.tierWeights);
+
+          const contrib = placementWeight * awardTypeWeight * tierWeight * seasonDecay;
+          out.set(teamNumber, out.get(teamNumber) + contrib);
+        }
+
+        return out;
+      }
+
+      // ---------- simulation ----------
+      function simulateEvent(baseRows, knobs) {
+        const teams = baseRows.map((r) => ({ ...r }));
+
+        const strengths = teams.map((t) => t.strength ?? 0);
+        const zStrength = normalizeArray(strengths);
+
+        const histScores = teams.map((t) => t.awardHistoryScore ?? 0);
+        const zHist = normalizeArray(histScores);
+
+        for (let i = 0; i < teams.length; i++) {
+          teams[i].zStrength = zStrength[i];
+          teams[i].zHist = zHist[i];
+        }
+
+        const N = teams.length;
+
+        // 1) Quals
+        const qualPerf = teams.map((t) => t.zStrength + randn() * knobs.qualNoise);
+        const order = [...teams.keys()].sort((a, b) => qualPerf[b] - qualPerf[a]);
+        const rankOf = new Array(N);
+        for (let i = 0; i < order.length; i++) rankOf[order[i]] = i + 1;
+
+        const qualPts = new Array(N).fill(0);
+        for (let i = 0; i < N; i++) qualPts[i] = qualPoints(rankOf[i], N, 1.07);
+
+        const qualLabel = rankOf.map((rk) => `Rank ${rk}`);
+
+        // 2) Alliances
+        const numAlliances = Math.min(knobs.numAlliances, Math.floor(N / 2));
+        const captains = order.slice(0, numAlliances);
+        const remaining = new Set([...teams.keys()]);
+        captains.forEach((idx) => remaining.delete(idx));
+
+        const alliances = [];
+        for (let i = 0; i < captains.length; i++) {
+          const cap = captains[i];
+          const candidates = Array.from(remaining);
+
+          let best = candidates[0];
+          let bestScore = -1e9;
+          for (const c of candidates) {
+            const sc = teams[c].zStrength + randn() * knobs.draftNoise;
+            if (sc > bestScore) {
+              bestScore = sc;
+              best = c;
+            }
+          }
+          remaining.delete(best);
+          alliances.push({ captainIdx: cap, partnerIdx: best, allianceNumber: i + 1 });
+        }
+
+        const alliancePts = new Array(N).fill(0);
+        for (const al of alliances) {
+          alliancePts[al.captainIdx] += allianceLeadPoints(al.allianceNumber);
+          alliancePts[al.partnerIdx] += draftAcceptancePoints(al.allianceNumber);
+        }
+
+        const allianceLabel = new Array(N).fill("Not picked");
+        for (const al of alliances) {
+          allianceLabel[al.captainIdx] = `Captain #${al.allianceNumber}`;
+          allianceLabel[al.partnerIdx] = `Pick #${al.allianceNumber}`;
+        }
+
+        // 3) Playoffs
+        const allianceStrength = alliances.map((al) => ({
+          al,
+          s: teams[al.captainIdx].zStrength + teams[al.partnerIdx].zStrength + randn() * knobs.playoffNoise,
+        }));
+
+        function winProb(sa, sb) {
+          const k = Math.max(0.2, knobs.playoffK);
+          const x = (sa - sb) / k;
+          return 1 / (1 + Math.exp(-x));
+        }
+        function playMatch(aIdx, bIdx) {
+          const A = allianceStrength[aIdx].s;
+          const B = allianceStrength[bIdx].s;
+          const p = winProb(A, B);
+          return Math.random() < p ? aIdx : bIdx;
+        }
+
+        let places = [];
+        if (numAlliances < 8) {
+          const sorted = [...allianceStrength.keys()].sort((i, j) => allianceStrength[j].s - allianceStrength[i].s);
+          places = [sorted[0], sorted[1], sorted[2], sorted[3]].filter((x) => x != null);
+        } else {
+          const idxByNum = new Map();
+          for (let i = 0; i < allianceStrength.length; i++) idxByNum.set(allianceStrength[i].al.allianceNumber, i);
+
+          const a1 = idxByNum.get(1),
+            a2 = idxByNum.get(2),
+            a3 = idxByNum.get(3),
+            a4 = idxByNum.get(4),
+            a5 = idxByNum.get(5),
+            a6 = idxByNum.get(6),
+            a7 = idxByNum.get(7),
+            a8 = idxByNum.get(8);
+
+          const qf1 = playMatch(a1, a8);
+          const qf2 = playMatch(a4, a5);
+          const qf3 = playMatch(a2, a7);
+          const qf4 = playMatch(a3, a6);
+
+          const sf1 = playMatch(qf1, qf2);
+          const sf2 = playMatch(qf3, qf4);
+
+          const winner = playMatch(sf1, sf2);
+          const runnerUp = winner === sf1 ? sf2 : sf1;
+
+          const semiLoser1 = sf1 === qf1 ? qf2 : qf1;
+          const semiLoser2 = sf2 === qf3 ? qf4 : qf3;
+
+          const third = playMatch(semiLoser1, semiLoser2);
+          const fourth = third === semiLoser1 ? semiLoser2 : semiLoser1;
+
+          places = [winner, runnerUp, third, fourth];
+        }
+
+        const playoffPtsArr = new Array(N).fill(0);
+        const playoffLabel = new Array(N).fill("No playoff points");
+        for (let place = 1; place <= Math.min(4, places.length); place++) {
+          const alIdx = places[place - 1];
+          const al = allianceStrength[alIdx].al;
+          const pts = playoffPoints(place);
+
+          const label = place === 1 ? "Winner" : place === 2 ? "Finalist" : place === 3 ? "3rd" : "4th";
+          playoffLabel[al.captainIdx] = label;
+          playoffLabel[al.partnerIdx] = label;
+
+          playoffPtsArr[al.captainIdx] += pts;
+          playoffPtsArr[al.partnerIdx] += pts;
+        }
+
+        // 4) Awards (history boost)
+        const awardPtsArr = new Array(N).fill(0);
+        const awardsLabel = new Array(N).fill("No major award");
+
+        // also track actual Inspire place per team for this simulation (1/2/3 or null)
+        const inspirePlaceArr = new Array(N).fill(null);
+
+        if (knobs.useAwards) {
+          const awardScore = teams.map((t) => {
+            const rawHist = Math.max(0, t.awardHistoryScore || 0);
+            const historyBoost = Math.log1p(rawHist) * knobs.historyScale;
+            return knobs.awardA * t.zStrength + knobs.awardB * t.zHist + historyBoost + randn() * knobs.awardNoise;
+          });
+
+          // Inspire 1/2/3 (record label + inspirePlaceArr)
+          (function pickInspire() {
+            const remainingIdx = [...teams.keys()];
+            for (let place = 1; place <= 3; place++) {
+              const scores = remainingIdx.map((i) => awardScore[i]);
+              const probs = softmax(scores, knobs.awardTemp);
+              const pick = sampleFromProbs(remainingIdx, probs);
+              awardPtsArr[pick] += inspirePoints(place);
+              awardsLabel[pick] = `Inspire ${place}`;
+              inspirePlaceArr[pick] = place;
+              remainingIdx.splice(remainingIdx.indexOf(pick), 1);
+            }
+          })();
+
+          function pickTopKForAward(k, pointsFn) {
+            const remainingIdx = [...teams.keys()];
+            for (let place = 1; place <= k; place++) {
+              const scores = remainingIdx.map((i) => awardScore[i]);
+              const probs = softmax(scores, knobs.awardTemp);
+              const pick = sampleFromProbs(remainingIdx, probs);
+              awardPtsArr[pick] += pointsFn(place);
+              const pos = remainingIdx.indexOf(pick);
+              if (pos >= 0) remainingIdx.splice(pos, 1);
+            }
+          }
+
+          for (let a = 0; a < knobs.otherAwardsCount; a++) pickTopKForAward(3, otherAwardPoints);
+
+          for (let i = 0; i < N; i++) {
+            if (awardsLabel[i] === "No major award" && awardPtsArr[i] > 0) awardsLabel[i] = "Other award (podium)";
+          }
+        }
+
+        const totalPts = new Array(N).fill(0);
+        for (let i = 0; i < N; i++) totalPts[i] = qualPts[i] + alliancePts[i] + playoffPtsArr[i] + awardPtsArr[i];
+
+        const idxSorted = [...teams.keys()].sort((i, j) => {
+          if (totalPts[j] !== totalPts[i]) return totalPts[j] - totalPts[i];
+          if (awardPtsArr[j] !== awardPtsArr[i]) return awardPtsArr[j] - awardPtsArr[i];
+          if (playoffPtsArr[j] !== playoffPtsArr[i]) return playoffPtsArr[j] - playoffPtsArr[i];
+          if (alliancePts[j] !== alliancePts[i]) return alliancePts[j] - alliancePts[i];
+          return qualPts[j] - qualPts[i];
+        });
+
+        return {
+          idxSorted,
+          totalPts,
+          qualPts,
+          alliancePts,
+          playoffPtsArr,
+          awardPtsArr,
+          qualLabel,
+          allianceLabel,
+          playoffLabel,
+          awardsLabel,
+          inspirePlaceArr,
+        };
+      }
+
+      function runMonteCarlo(baseRows, knobs) {
+        const K = Math.max(200, Math.min(50000, Number(knobs.sims) || 5000));
+        const slots = Math.max(1, Math.min(Number(knobs.advanceSlots) || 1, baseRows.length));
+
+        const wins = new Map();
+        const sumPts = new Map();
+        const sumAwardPts = new Map();
+        const sumPlayoffPts = new Map();
+        const sumAlliancePts = new Map();
+        const sumQualPts = new Map();
+
+        // mode counters for labels in parentheses
+        const modeQual = new Map();
+        const modeAlliance = new Map();
+        const modePlayoff = new Map();
+
+        // Inspire tracking to label Inspire 1/2/3 when it actually happens often
+        const inspireCounts = new Map(); // teamNumber -> [c1,c2,c3]
+        const inspireAny = new Map();    // teamNumber -> count (any inspire)
+
+        // still keep awards mode for non-inspire label fallback
+        const modeAwardsFallback = new Map();
+
+        for (const r of baseRows) {
+          wins.set(r.teamNumber, 0);
+          sumPts.set(r.teamNumber, 0);
+          sumAwardPts.set(r.teamNumber, 0);
+          sumPlayoffPts.set(r.teamNumber, 0);
+          sumAlliancePts.set(r.teamNumber, 0);
+          sumQualPts.set(r.teamNumber, 0);
+
+          modeQual.set(r.teamNumber, new Map());
+          modeAlliance.set(r.teamNumber, new Map());
+          modePlayoff.set(r.teamNumber, new Map());
+          modeAwardsFallback.set(r.teamNumber, new Map());
+
+          inspireCounts.set(r.teamNumber, [0, 0, 0]);
+          inspireAny.set(r.teamNumber, 0);
+        }
+
+        for (let it = 0; it < K; it++) {
+          const sim = simulateEvent(baseRows, knobs);
+          const top = sim.idxSorted.slice(0, slots);
+
+          for (const i of sim.idxSorted) {
+            const tn = baseRows[i].teamNumber;
+
+            sumPts.set(tn, sumPts.get(tn) + sim.totalPts[i]);
+            sumAwardPts.set(tn, sumAwardPts.get(tn) + sim.awardPtsArr[i]);
+            sumPlayoffPts.set(tn, sumPlayoffPts.get(tn) + sim.playoffPtsArr[i]);
+            sumAlliancePts.set(tn, sumAlliancePts.get(tn) + sim.alliancePts[i]);
+            sumQualPts.set(tn, sumQualPts.get(tn) + sim.qualPts[i]);
+
+            inc(modeQual.get(tn), sim.qualLabel[i]);
+            inc(modeAlliance.get(tn), sim.allianceLabel[i]);
+            inc(modePlayoff.get(tn), sim.playoffLabel[i]);
+
+            // fallback label mode (Other award / No major award etc.)
+            inc(modeAwardsFallback.get(tn), sim.awardsLabel[i]);
+
+            // Inspire 1/2/3 exact place frequency
+            const p = sim.inspirePlaceArr[i];
+            if (p === 1 || p === 2 || p === 3) {
+              inspireAny.set(tn, inspireAny.get(tn) + 1);
+              const arr = inspireCounts.get(tn);
+              arr[p - 1] += 1;
+            }
+          }
+
+          for (const i of top) {
+            const tn = baseRows[i].teamNumber;
+            wins.set(tn, wins.get(tn) + 1);
+          }
+        }
+	// ---- GLOBAL INSPIRE TAGS (exactly one of each) ----
+const inspireScore = []; // [{ tn, score }]
+
+for (const r of baseRows) {
+  const tn = r.teamNumber;
+  const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
+
+  const p1 = c1 / K;
+  const p2 = c2 / K;
+  const p3 = c3 / K;
+
+  // weighted: Inspire 1 > Inspire 2 > Inspire 3
+  const score = 3 * p1 + 2 * p2 + 1 * p3;
+  inspireScore.push({ tn, score });
+}
+
+inspireScore.sort((a, b) => b.score - a.score);
+
+const globalInspire = new Map();
+if (inspireScore[0]?.score > 0) globalInspire.set(inspireScore[0].tn, "Inspire 1");
+if (inspireScore[1]?.score > 0) globalInspire.set(inspireScore[1].tn, "Inspire 2");
+if (inspireScore[2]?.score > 0) globalInspire.set(inspireScore[2].tn, "Inspire 3");
+	
+        const out = new Map();
+        for (const r of baseRows) {
+          const tn = r.teamNumber;
+          const pInspire = (inspireAny.get(tn) || 0) / K;
+          const [c1, c2, c3] = inspireCounts.get(tn) || [0, 0, 0];
+
+          // choose which inspire place is most common for THIS team
+          let bestPlace = 1;
+          if (c2 >= c1 && c2 >= c3) bestPlace = 2;
+          else if (c3 >= c1 && c3 >= c2) bestPlace = 3;
+
+          // show Inspire label only if it happens "often enough"
+          const inspireThreshold = 0.35; // tweakable; 0.2–0.3 works well
+          const modeAwards =
+            pInspire >= inspireThreshold ? `Inspire ${bestPlace}` : (topKey(modeAwardsFallback.get(tn)) || "—");
+
+          out.set(tn, {
+            pAdvance: wins.get(tn) / K,
+            expPoints: sumPts.get(tn) / K,
+            expAward: sumAwardPts.get(tn) / K,
+            expPlayoff: sumPlayoffPts.get(tn) / K,
+            expAlliance: sumAlliancePts.get(tn) / K,
+            expQual: sumQualPts.get(tn) / K,
+
+            modeQual: topKey(modeQual.get(tn)) || "—",
+            modeAlliance: topKey(modeAlliance.get(tn)) || "—",
+            modePlayoff: topKey(modePlayoff.get(tn)) || "—",
+            modeAwards: globalInspire.get(tn) || (topKey(modeAwardsFallback.get(tn)) || "—"),
+          });
+        }
+        return out;
+      }
+
+      // ---------- App ----------
+      function App() {
+        const [eventCode, setEventCode] = React.useState("USWIBRQ1");
+        const [season, setSeason] = React.useState(2025);
+
+        const [loading, setLoading] = React.useState(false);
+        const [simLoading, setSimLoading] = React.useState(false);
+        const [error, setError] = React.useState(null);
+        const [warnings, setWarnings] = React.useState([]);
+
+        const [rows, setRows] = React.useState([]);
+
+        const [advanceSlots, setAdvanceSlots] = React.useState(2);
+        const [sims, setSims] = React.useState(5000);
+
+        const [useAwards, setUseAwards] = React.useState(true);
+
+        const [awardA, setAwardA] = React.useState(0.55);
+        const [awardB, setAwardB] = React.useState(0.45);
+        const [awardTemp, setAwardTemp] = React.useState(0.8);
+        const [historyScale, setHistoryScale] = React.useState(1.5);
+
+        const [seasonDecay, setSeasonDecay] = React.useState(0.8);
+
+        const [qualNoise, setQualNoise] = React.useState(0.9);
+        const [draftNoise, setDraftNoise] = React.useState(0.9);
+        const [playoffNoise, setPlayoffNoise] = React.useState(0.4);
+        const [playoffK, setPlayoffK] = React.useState(0.9);
+
+        const [awardNoise, setAwardNoise] = React.useState(0.2);
+        const [otherAwardsCount, setOtherAwardsCount] = React.useState(8);
+
+        const [numAlliances, setNumAlliances] = React.useState(8);
+
+        async function onAnalyze() {
+          setLoading(true);
+          setError(null);
+          setWarnings([]);
+
+          try {
+            const dEvent = await gql(eventTeamsQuery(), {
+              season: Number(season),
+              code: eventCode.trim(),
+            });
+            const teams = dEvent?.eventByCode?.teams || [];
+            if (!teams.length) throw new Error("No teams returned for that event/season.");
+
+            const base = teams.map((t) => ({
+              teamNumber: t.team.number,
+              teamName: t.team.name,
+            }));
+            const teamNums = base.map((t) => t.teamNumber);
+
+            const qBatch = buildBatchTeamQuickStatsQuery(season, teamNums);
+            const dBatch = await gql(qBatch, {});
+
+            const withStrength = base.map((t, i) => {
+              const node = dBatch?.[`t${i}`];
+              const strength = Number(node?.quickStats?.tot?.value);
+              return {
+                ...t,
+                strength: Number.isFinite(strength) ? strength : 0,
+                awardHistoryScore: 0,
+
+                pAdvance: null,
+                expPoints: null,
+                expAward: null,
+                expPlayoff: null,
+                expAlliance: null,
+                expQual: null,
+
+                modeQual: "—",
+                modeAlliance: "—",
+                modePlayoff: "—",
+                modeAwards: "—",
+              };
+            });
+
+            const { awardRows, warnings: w } = await fetchAwardsHistoryBestEffort(teamNums);
+
+            const historyKnobs = {
+              eventSeason: Number(season),
+              seasonDecay: Number(seasonDecay),
+              inspireWeight: 1.0,
+              thinkWeight: 0.7,
+              otherAwardTypeWeight: 0.45,
+              tierWeights: { champs: 1.0, state: 0.75, qual: 0.45 },
+            };
+
+            const histMap = buildAwardHistoryScores(teamNums, awardRows, historyKnobs);
+            for (const r of withStrength) r.awardHistoryScore = histMap.get(r.teamNumber) || 0;
+
+            setWarnings(w);
+
+            withStrength.sort((a, b) => (b.strength ?? 0) - (a.strength ?? 0));
+            setRows(withStrength.map((r, idx) => ({ ...r, rank: idx + 1 })));
+          } catch (err) {
+            setError(err?.message || String(err));
+          } finally {
+            setLoading(false);
+          }
+        }
+
+        function onRunSim() {
+          setSimLoading(true);
+          setError(null);
+
+          try {
+            if (!rows.length) return;
+
+            const knobs = {
+              sims: Number(sims),
+              advanceSlots: Number(advanceSlots),
+              numAlliances: Number(numAlliances),
+
+              useAwards: !!useAwards,
+              awardA: Number(awardA),
+              awardB: Number(awardB),
+              awardTemp: Number(awardTemp),
+              historyScale: Number(historyScale),
+
+              qualNoise: Number(qualNoise),
+              draftNoise: Number(draftNoise),
+              playoffNoise: Number(playoffNoise),
+              playoffK: Number(playoffK),
+
+              awardNoise: Number(awardNoise),
+              otherAwardsCount: Number(otherAwardsCount),
+            };
+
+            const simOut = runMonteCarlo(rows, knobs);
+
+            const updated = rows.map((r) => {
+              const s = simOut.get(r.teamNumber);
+              return {
+                ...r,
+                pAdvance: s?.pAdvance ?? 0,
+                expPoints: s?.expPoints ?? 0,
+                expAward: s?.expAward ?? 0,
+                expPlayoff: s?.expPlayoff ?? 0,
+                expAlliance: s?.expAlliance ?? 0,
+                expQual: s?.expQual ?? 0,
+                modeQual: s?.modeQual ?? "—",
+                modeAlliance: s?.modeAlliance ?? "—",
+                modePlayoff: s?.modePlayoff ?? "—",
+                modeAwards: s?.modeAwards ?? "—",
+              };
+            });
+
+            updated.sort((a, b) => {
+              if ((b.pAdvance ?? 0) !== (a.pAdvance ?? 0)) return (b.pAdvance ?? 0) - (a.pAdvance ?? 0);
+              return (b.expPoints ?? 0) - (a.expPoints ?? 0);
+            });
+
+            setRows(updated.map((r, idx) => ({ ...r, rank: idx + 1 })));
+          } catch (err) {
+            setError(err?.message || String(err));
+          } finally {
+            setSimLoading(false);
+          }
+        }
+
+        const cellWithMode = (val, mode, digits = 1) => {
+          if (val == null) return "—";
+          return `${fmtNum(val, digits)} (${mode || "—"})`;
+        };
+
+        return e(
+          "div",
+          { className: "min-h-screen w-full text-white" },
+
+          e("div", {
+            className:
+              "pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_top,rgba(124,58,237,0.35),transparent_45%),radial-gradient(circle_at_20%_60%,rgba(59,130,246,0.18),transparent_45%)]",
+          }),
+
+          e(
+            "div",
+            { className: "relative mx-auto max-w-6xl px-6 py-10" },
+
+            e(
+              "div",
+              { className: "flex justify-end" },
+              e(
+                "button",
+                {
+                  className: "h-10 w-10 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 transition",
+                  title: "Settings",
+                },
+                "⚙️"
+              )
+            ),
+
+            e(
+              "div",
+              { className: "mt-6 text-center" },
+              e("h1", { className: "text-5xl font-extrabold tracking-tight" }, "FTC Advancement"),
+              e(
+                "p",
+                { className: "mt-3 text-sm text-white/70" },
+                "Future event prediction: strength + award history → simulate advancement points → P(advance)."
+              ),
+
+              e(
+                "div",
+                {
+                  className:
+                    "mx-auto mt-6 flex max-w-2xl flex-col gap-3 rounded-2xl border border-white/10 bg-white/5 p-3 shadow-[0_0_0_1px_rgba(124,58,237,0.35)] sm:flex-row sm:items-center",
+                },
+                e("div", { className: "flex items-center gap-2 px-2 text-white/60" }, "🔎"),
+                e("input", {
+                  value: eventCode,
+                  onChange: (ev) => setEventCode(ev.target.value),
+                  className: "w-full bg-transparent text-sm outline-none placeholder:text-white/30",
+                  placeholder: "Event code (e.g., USWIBRQ1)",
+                }),
+                e("input", {
+                  type: "number",
+                  value: season,
+                  onChange: (ev) => setSeason(Number(ev.target.value || 0)),
+                  className:
+                    "w-full sm:w-28 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                }),
+                e(
+                  "button",
+                  {
+                    onClick: onAnalyze,
+                    disabled: loading,
+                    className:
+                      "rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-semibold hover:bg-violet-500 disabled:opacity-60",
+                  },
+                  loading ? "Analyzing…" : "Analyze"
+                )
+              ),
+
+              warnings.length
+                ? e(
+                    "div",
+                    { className: "mx-auto mt-3 max-w-2xl text-left text-xs text-white/50" },
+                    warnings.slice(0, 6).map((w, i) => e("div", { key: i }, "• ", w))
+                  )
+                : null,
+
+              error
+                ? e(
+                    "div",
+                    { className: "mx-auto mt-3 max-w-2xl text-left text-sm text-red-300 whitespace-pre-wrap" },
+                    error
+                  )
+                : null
+            ),
+
+            e(
+              "div",
+              { className: "mt-10 grid grid-cols-1 gap-6 lg:grid-cols-3" },
+
+              // TABLE
+              e(
+                "div",
+                { className: "lg:col-span-2" },
+                e(
+                  "div",
+                  { className: "mb-3 flex items-center justify-between" },
+                  e("h2", { className: "text-lg font-semibold" }, "Event Analysis"),
+                  e(
+                    "div",
+                    { className: "rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white/70" },
+                    rows.length ? `${rows.length} Teams Found` : "No teams loaded"
+                  )
+                ),
+                e(
+                  "div",
+                  { className: "overflow-hidden rounded-2xl border border-white/10 bg-black/20" },
+                  e(
+                    "div",
+                    { className: "overflow-x-auto" },
+                    e(
+                      "table",
+                      { className: "min-w-full text-left text-sm" },
+                      e(
+                        "thead",
+                        { className: "bg-white/5 text-xs text-white/60" },
+                        e(
+                          "tr",
+                          null,
+                          [
+                            "Rank",
+                            "Team #",
+                            "Team Name",
+                            "Strength",
+                            "Award History",
+                            "Exp. Points",
+                            "Adv. Chance",
+                            "Exp. Qual",
+                            "Exp. Alliance",
+                            "Exp. Playoff",
+                            "Exp. Awards",
+                          ].map((h) => e("th", { key: h, className: "px-3 py-3 whitespace-nowrap" }, h))
+                        )
+                      ),
+                      e(
+                        "tbody",
+                        { className: "divide-y divide-white/5" },
+                        rows.length
+                          ? rows.map((r) =>
+                              e(
+                                "tr",
+                                { key: r.teamNumber, className: "hover:bg-white/5" },
+                                e("td", { className: "px-3 py-3 text-white/70 whitespace-nowrap" }, r.rank),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 font-mono text-sky-300 whitespace-nowrap" },
+                                  r.teamNumber
+                                ),
+                                e("td", { className: "px-3 py-3 font-medium" }, r.teamName),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 whitespace-nowrap" },
+                                  e(
+                                    "span",
+                                    {
+                                      className:
+                                        "inline-flex items-center rounded-full border border-violet-400/20 bg-violet-500/10 px-2 py-0.5 text-xs text-violet-200",
+                                    },
+                                    fmtNum(r.strength, 2)
+                                  )
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  fmtNum(r.awardHistoryScore, 2)
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  r.expPoints == null ? "—" : fmtNum(r.expPoints, 1)
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 whitespace-nowrap" },
+                                  e(
+                                    "span",
+                                    {
+                                      className:
+                                        "inline-flex items-center rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/80",
+                                    },
+                                    fmtPct(r.pAdvance)
+                                  )
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  cellWithMode(r.expQual, r.modeQual, 1)
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  cellWithMode(r.expAlliance, r.modeAlliance, 1)
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  cellWithMode(r.expPlayoff, r.modePlayoff, 1)
+                                ),
+                                e(
+                                  "td",
+                                  { className: "px-3 py-3 text-white/70 whitespace-nowrap" },
+                                  cellWithMode(r.expAward, r.modeAwards, 1)
+                                )
+                              )
+                            )
+                          : e(
+                              "tr",
+                              null,
+                              e(
+                                "td",
+                                { colSpan: 11, className: "px-4 py-10 text-center text-white/50" },
+                                "Enter an event code + season and click Analyze."
+                              )
+                            )
+                      )
+                    )
+                  )
+                )
+              ),
+
+              // RIGHT PANEL
+              e(
+                "div",
+                { className: "space-y-6" },
+
+                e(
+                  "div",
+                  { className: "rounded-2xl border border-white/10 bg-black/20 p-5" },
+                  e(
+                    "div",
+                    { className: "flex items-center gap-2" },
+                    e(
+                      "span",
+                      { className: "inline-flex h-7 w-7 items-center justify-center rounded-lg bg-sky-500/15" },
+                      "▶️"
+                    ),
+                    e("div", { className: "font-semibold" }, "Run Simulation")
+                  ),
+                  e(
+                    "p",
+                    { className: "mt-2 text-sm text-white/65" },
+                    "Simulates qual ranks, alliance draft, playoffs, and judged awards."
+                  ),
+
+                  e(
+                    "div",
+                    { className: "mt-4 grid grid-cols-2 gap-3" },
+                    e(
+                      "div",
+                      null,
+                      e("label", { className: "text-xs text-white/60" }, "Advancement slots"),
+                      e("input", {
+                        type: "number",
+                        min: 1,
+                        value: advanceSlots,
+                        onChange: (ev) => setAdvanceSlots(Math.max(1, Number(ev.target.value || 1))),
+                        className:
+                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                      })
+                    ),
+                    e(
+                      "div",
+                      null,
+                      e("label", { className: "text-xs text-white/60" }, "Simulations"),
+                      e("input", {
+                        type: "number",
+                        min: 200,
+                        step: 100,
+                        value: sims,
+                        onChange: (ev) => setSims(Math.max(200, Number(ev.target.value || 5000))),
+                        className:
+                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                      })
+                    )
+                  ),
+
+                  e(
+                    "div",
+                    { className: "mt-3 grid grid-cols-2 gap-3" },
+                    e(
+                      "div",
+                      null,
+                      e("label", { className: "text-xs text-white/60" }, "Alliances"),
+                      e("input", {
+                        type: "number",
+                        min: 2,
+                        max: 16,
+                        value: numAlliances,
+                        onChange: (ev) => setNumAlliances(clamp(Number(ev.target.value || 8), 2, 16)),
+                        className:
+                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                      })
+                    ),
+                    e(
+                      "div",
+                      null,
+                      e("label", { className: "text-xs text-white/60" }, "Other awards"),
+                      e("input", {
+                        type: "number",
+                        min: 0,
+                        max: 12,
+                        value: otherAwardsCount,
+                        onChange: (ev) => setOtherAwardsCount(clamp(Number(ev.target.value || 8), 0, 12)),
+                        className:
+                          "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                      })
+                    )
+                  ),
+
+                  e(
+                    "div",
+                    {
+                      className:
+                        "mt-4 flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-3 py-3",
+                    },
+                    e(
+                      "div",
+                      null,
+                      e("div", { className: "text-sm font-semibold" }, "Use Award History"),
+                      e("div", { className: "text-xs text-white/60" }, "Boosts awards using past Inspire/Think/etc.")
+                    ),
+                    e("input", {
+                      type: "checkbox",
+                      checked: useAwards,
+                      onChange: (ev) => setUseAwards(ev.target.checked),
+                    })
+                  ),
+
+                  e(
+                    "button",
+                    {
+                      onClick: onRunSim,
+                      disabled: simLoading || !rows.length,
+                      className:
+                        "mt-4 w-full rounded-xl bg-sky-500 px-4 py-3 text-sm font-semibold hover:bg-sky-400 disabled:opacity-60",
+                    },
+                    simLoading ? "Running…" : "Run Simulation"
+                  )
+                ),
+
+                e(
+                  "div",
+                  { className: "rounded-2xl border border-white/10 bg-black/20 p-5" },
+                  e("div", { className: "font-semibold" }, "Model Inputs"),
+                  e("p", { className: "mt-2 text-sm text-white/65" }, "Safe knobs to tweak."),
+
+                  e(
+                    "div",
+                    { className: "mt-4 space-y-3" },
+                    e(
+                      "div",
+                      { className: "grid grid-cols-2 gap-3" },
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Awards: Strength weight (a)"),
+                        e("input", {
+                          type: "number",
+                          step: "0.05",
+                          value: awardA,
+                          onChange: (ev) => setAwardA(Number(ev.target.value || 0)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      ),
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Awards: History weight (b)"),
+                        e("input", {
+                          type: "number",
+                          step: "0.05",
+                          value: awardB,
+                          onChange: (ev) => setAwardB(Number(ev.target.value || 0)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      )
+                    ),
+
+                    e(
+                      "div",
+                      { className: "grid grid-cols-2 gap-3" },
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Awards temperature"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: awardTemp,
+                          onChange: (ev) => setAwardTemp(Number(ev.target.value || 1)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      ),
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "History boost scale"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: historyScale,
+                          onChange: (ev) => setHistoryScale(Number(ev.target.value || 1.5)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      )
+                    ),
+
+                    e(
+                      "div",
+                      { className: "grid grid-cols-2 gap-3" },
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Season decay (history)"),
+                        e("input", {
+                          type: "number",
+                          step: "0.05",
+                          value: seasonDecay,
+                          onChange: (ev) => setSeasonDecay(Number(ev.target.value || 0.8)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      ),
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Awards noise"),
+                        e("input", {
+                          type: "number",
+                          step: "0.05",
+                          value: awardNoise,
+                          onChange: (ev) => setAwardNoise(Number(ev.target.value || 0.2)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      )
+                    ),
+
+                    e(
+                      "div",
+                      { className: "grid grid-cols-2 gap-3" },
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Qual noise"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: qualNoise,
+                          onChange: (ev) => setQualNoise(Number(ev.target.value || 0.9)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      ),
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Draft noise"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: draftNoise,
+                          onChange: (ev) => setDraftNoise(Number(ev.target.value || 0.9)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      )
+                    ),
+
+                    e(
+                      "div",
+                      { className: "grid grid-cols-2 gap-3" },
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Playoff noise"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: playoffNoise,
+                          onChange: (ev) => setPlayoffNoise(Number(ev.target.value || 0.4)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      ),
+                      e(
+                        "div",
+                        null,
+                        e("label", { className: "text-xs text-white/60" }, "Playoff k (randomness)"),
+                        e("input", {
+                          type: "number",
+                          step: "0.1",
+                          value: playoffK,
+                          onChange: (ev) => setPlayoffK(Number(ev.target.value || 0.9)),
+                          className:
+                            "mt-1 w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm outline-none",
+                        })
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById("root")).render(e(App));
+    </script>
+  </body>
+</html>
